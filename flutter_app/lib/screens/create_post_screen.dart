@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../api.dart';
+import '../widgets/media_widgets.dart';
 
 class CreatePostScreen extends StatefulWidget {
   final bool reel;
@@ -11,6 +12,13 @@ class CreatePostScreen extends StatefulWidget {
 
 class _CreatePostScreenState extends State<CreatePostScreen> {
   final _caption = TextEditingController();
+
+  @override
+  void dispose() {
+    _caption.dispose();
+    super.dispose();
+  }
+
   XFile? _file;
   bool _busy = false;
   String? _error;
@@ -21,12 +29,24 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
     final f = video
         ? await picker.pickVideo(source: ImageSource.gallery)
         : await picker.pickImage(source: ImageSource.gallery);
-    if (f != null) setState(() => _file = f);
+    if (f == null) return;
+    if (video) {
+      final d = await localVideoDuration(f.path);
+      if (d != null && d > kMaxVideo) {
+        if (mounted) setState(() => _error = 'Video ${kMaxVideo.inMinutes} daqiqadan uzun bo\'lmasin');
+        return;
+      }
+    }
+    if (mounted) setState(() { _file = f; _error = null; });
   }
 
   Future<void> _submit() async {
     if (widget.reel && _file == null) {
       setState(() => _error = 'Reels uchun video tanlang');
+      return;
+    }
+    if (!widget.reel && _file == null && _caption.text.trim().isEmpty) {
+      setState(() => _error = 'Matn yozing yoki rasm/video tanlang');
       return;
     }
     setState(() {
@@ -40,7 +60,9 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
       };
       if (_file != null && Api.isVideoName(_file!.name)) {
         final mid = await Api.i.uploadVideoChunked(_file!.path, _file!.name,
-            onProgress: (v) => setState(() => _progress = v));
+            onProgress: (v) {
+              if (mounted) setState(() => _progress = v);
+            });
         await Api.i.post('/posts', {...fields, 'media_id': mid});
       } else if (_file != null) {
         await Api.i.upload('/posts', fields, _file!.path);
@@ -49,7 +71,7 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
       }
       if (mounted) Navigator.pop(context, true);
     } on ApiError catch (e) {
-      setState(() => _error = e.message);
+      if (mounted) setState(() => _error = e.message);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -71,7 +93,7 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
           OutlinedButton.icon(
               onPressed: _busy ? null : () => _pick(true),
               icon: const Icon(Icons.videocam),
-              label: const Text('Video (maks 2 soat)')),
+              label: const Text('Video (maks 25 daqiqa)')),
           if (!widget.reel)
             OutlinedButton.icon(
                 onPressed: _busy ? null : () => _pick(false),

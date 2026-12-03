@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../api.dart';
+import '../widgets/avatar.dart';
 import '../widgets/media_widgets.dart';
 
 class ChatRoomScreen extends StatefulWidget {
@@ -21,13 +22,17 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   WebSocketChannel? _ws;
   StreamSubscription? _sub;
   bool _loading = true, _live = false, _closed = false;
+  bool _reconnecting = false, _sending = false;
+  double? _upProgress; // null = yuklanmayapti
   String? _error;
   int _retry = 0;
 
   int get _id => chat['id'] as int;
   bool get _staff => chat['role'] == 'owner' || chat['role'] == 'admin';
   bool get _canWrite {
-    if (chat['type'] == 'direct' || chat['type'] == 'group') return chat['joined'] == true;
+    if (chat['type'] == 'direct' || chat['type'] == 'group') {
+      return chat['joined'] == true;
+    }
     return _staff;
   }
 
@@ -56,16 +61,18 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
 
   Future<void> _load() async {
     try {
-      final d = await Api.i.get('/chats/$_id/messages?limit=50', chatId: _id) as List;
+      final d = await Api.i.get('/chats/$_id/messages?limit=50', chatId: _id)
+          as List;
+      if (!mounted) return;
       setState(() {
         _msgs
           ..clear()
           ..addAll(d.map((e) => Map<String, dynamic>.from(e as Map)));
         _error = null;
       });
-      _toBottom();
+      _toBottom(force: true);
     } on ApiError catch (e) {
-      setState(() => _error = e.message);
+      if (mounted) setState(() => _error = e.message);
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -73,6 +80,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
 
   void _connect() {
     if (_closed || !_canRead) return;
+    // eski ulanishni yopamiz, aks holda xabarlar ikki marta keladi
+    _sub?.cancel();
+    _ws?.sink.close();
     try {
       final ws = WebSocketChannel.connect(Uri.parse(Api.i.wsUrl(_id)));
       _ws = ws;
@@ -96,44 +106,60 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   }
 
   void _reconnect() {
-    if (_closed) return;
+    if (_closed || _reconnecting) return; // onDone va onError ikkalasi chaqirishi mumkin
+    _reconnecting = true;
     if (mounted) setState(() => _live = false);
     _retry = _retry < 6 ? _retry + 1 : 6;
-    Future.delayed(Duration(seconds: _retry * 2), () {
+    Future.delayed(Duration(seconds: _retry * 2), () async {
+      _reconnecting = false;
       if (_closed) return;
-      _load().then((_) => _connect()); // uzilgan vaqtdagi xabarlarni ham oladi
+      await _load(); // uzilgan vaqtdagi xabarlarni ham oladi
+      _connect();
     });
   }
 
-  void _add(Map<String, dynamic> m) {
-    if (_msgs.any((x) => x['id'] == m['id'])) return;
-    if (!mounted) return;
-    setState(() => _msgs.add(m));
-    _toBottom();
+  bool _nearBottom() {
+    if (!_scroll.hasClients) return true;
+    final p = _scroll.position;
+    return p.maxScrollExtent - p.pixels < 160;
   }
 
-  void _toBottom() {
+  void _add(Map<String, dynamic> m) {
+    if (!mounted) return;
+    if (_msgs.any((x) => x['id'] == m['id'])) return;
+    final mine = m['user']?['id'] == Api.i.user?['id'];
+    final stick = mine || _nearBottom(); // tepaga o'qiyotgan bo'lsa tortib yubormaymiz
+    setState(() => _msgs.add(m));
+    if (stick) _toBottom(force: true);
+  }
+
+  void _toBottom({bool force = false}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scroll.hasClients) {
+      if (_scroll.hasClients && force) {
         _scroll.jumpTo(_scroll.position.maxScrollExtent);
       }
     });
   }
 
   void _snack(String m) {
-    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+    }
   }
 
   Future<void> _send() async {
     final t = _text.text.trim();
-    if (t.isEmpty) return;
+    if (t.isEmpty || _sending) return;
+    _sending = true;
     _text.clear();
     try {
       final m = await Api.i.post('/chats/$_id/messages', {'text': t}, _id);
       _add(Map<String, dynamic>.from(m as Map));
     } on ApiError catch (e) {
-      _text.text = t;
+      if (mounted) _text.text = t;
       _snack(e.message);
+    } finally {
+      _sending = false;
     }
   }
 
@@ -143,27 +169,42 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         ? await picker.pickVideo(source: ImageSource.gallery)
         : await picker.pickImage(source: ImageSource.gallery);
     if (f == null) return;
-    _snack('Yuklanmoqda... (katta video bo\'laklab yuboriladi)');
+    if (video) {
+      final d = await localVideoDuration(f.path);
+      if (d != null && d > kMaxVideo) {
+        _snack('Video ${kMaxVideo.inMinutes} daqiqadan uzun bo\'lmasin');
+        return;
+      }
+    }
+    if (!mounted) return;
+    setState(() => _upProgress = 0);
     try {
       final dynamic m;
       if (video) {
-        final mid = await Api.i.uploadVideoChunked(f.path, f.name);
-        m = await Api.i.post(
-            '/chats/$_id/messages', {'text': _text.text.trim(), 'media_id': mid}, _id);
+        final mid = await Api.i.uploadVideoChunked(f.path, f.name,
+            onProgress: (v) {
+          if (mounted) setState(() => _upProgress = v);
+        });
+        m = await Api.i.post('/chats/$_id/messages',
+            {'text': _text.text.trim(), 'media_id': mid}, _id);
       } else {
-        m = await Api.i.upload('/chats/$_id/messages', {'text': _text.text.trim()}, f.path,
+        m = await Api.i.upload(
+            '/chats/$_id/messages', {'text': _text.text.trim()}, f.path,
             chatId: _id);
       }
       _text.clear();
       _add(Map<String, dynamic>.from(m as Map));
     } on ApiError catch (e) {
       _snack(e.message);
+    } finally {
+      if (mounted) setState(() => _upProgress = null);
     }
   }
 
   Future<void> _join() async {
     try {
       final c = await Api.i.post('/chats/$_id/join');
+      if (!mounted) return;
       setState(() => chat = Map<String, dynamic>.from(c as Map));
       await _load();
       _connect();
@@ -179,15 +220,20 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       builder: (_) => AlertDialog(
         title: const Text('Admin tayinlash'),
         content: TextField(
-            controller: ctl, decoration: const InputDecoration(hintText: 'username')),
+            controller: ctl,
+            decoration: const InputDecoration(hintText: 'username')),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Bekor')),
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Bekor')),
           FilledButton(
-              onPressed: () => Navigator.pop(context, ctl.text.trim().toLowerCase()),
+              onPressed: () =>
+                  Navigator.pop(context, ctl.text.trim().toLowerCase()),
               child: const Text('Tayinlash')),
         ],
       ),
     );
+    ctl.dispose();
     if (u == null || u.isEmpty) return;
     try {
       await Api.i.post('/chats/$_id/admins', {'username': u, 'admin': true});
@@ -197,14 +243,92 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     }
   }
 
+  Widget _inputBar(ColorScheme cs) {
+    final busy = _upProgress != null;
+    return SafeArea(
+      top: false,
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        if (busy) LinearProgressIndicator(value: _upProgress, minHeight: 2),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(6, 6, 8, 8),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+            IconButton(
+                onPressed: busy ? null : () => _attach(false),
+                icon: const Icon(Icons.image_outlined)),
+            IconButton(
+                onPressed: busy ? null : () => _attach(true),
+                icon: const Icon(Icons.videocam_outlined)),
+            Expanded(
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                decoration: BoxDecoration(
+                    color: cs.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(24)),
+                child: TextField(
+                  controller: _text,
+                  minLines: 1,
+                  maxLines: 4,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: const InputDecoration(
+                      hintText: 'Xabar...',
+                      border: InputBorder.none,
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(vertical: 12)),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            GestureDetector(
+              onTap: _send,
+              child: Container(
+                width: 44,
+                height: 44,
+                decoration: const BoxDecoration(
+                    shape: BoxShape.circle, gradient: kBazmGradient),
+                child:
+                    const Icon(Icons.send_rounded, color: Colors.white, size: 20),
+              ),
+            ),
+          ]),
+        ),
+      ]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     final myId = Api.i.user?['id'];
     return Scaffold(
       appBar: AppBar(
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        centerTitle: false,
+        titleSpacing: 0,
         title: Row(children: [
-          Expanded(child: Text('${chat['title']}', overflow: TextOverflow.ellipsis)),
-          Icon(Icons.circle, size: 10, color: _live ? Colors.green : Colors.grey),
+          Container(
+            width: 36,
+            height: 36,
+            decoration: const BoxDecoration(
+                shape: BoxShape.circle, gradient: kBazmGradient),
+            child: const Icon(Icons.forum_rounded, color: Colors.white, size: 19),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('${chat['title']}',
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.w700)),
+                  Text(_live ? 'onlayn' : 'ulanmoqda...',
+                      style: TextStyle(
+                          fontSize: 11,
+                          color: _live ? Colors.green : cs.outline)),
+                ]),
+          ),
         ]),
         actions: [
           if (chat['role'] == 'owner' && chat['type'] != 'direct')
@@ -218,39 +342,40 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         Expanded(
           child: _loading
               ? const Center(child: CircularProgressIndicator())
-              : _error != null
+              : (_error != null && _msgs.isEmpty)
                   ? Center(child: Text(_error!))
                   : !_canRead
                       ? Center(
                           child: FilledButton(
-                              onPressed: _join, child: const Text('Qo\'shilish')))
-                      : ListView.builder(
-                          controller: _scroll,
-                          padding: const EdgeInsets.all(8),
-                          itemCount: _msgs.length,
-                          itemBuilder: (_, i) => _Bubble(
-                              msg: _msgs[i], mine: _msgs[i]['user']['id'] == myId, chatId: _id)),
+                              onPressed: _join,
+                              child: const Text('Qo\'shilish')))
+                      : _msgs.isEmpty
+                          ? Center(
+                              child: Text('Hali xabar yo\'q. Birinchi bo\'lib yozing!',
+                                  style: TextStyle(color: cs.outline)))
+                          : ListView.builder(
+                              controller: _scroll,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 8),
+                              itemCount: _msgs.length,
+                              itemBuilder: (_, i) {
+                                final u = _msgs[i]['user'];
+                                final prev =
+                                    i > 0 ? _msgs[i - 1]['user']['id'] : null;
+                                return _Bubble(
+                                    msg: _msgs[i],
+                                    mine: u['id'] == myId,
+                                    head: prev != u['id'],
+                                    chatId: _id);
+                              }),
         ),
         if (_canRead && !_canWrite && chat['type'] != 'channel')
           Padding(
               padding: const EdgeInsets.all(8),
-              child: FilledButton(onPressed: _join, child: const Text('Qo\'shilish')))
+              child: FilledButton(
+                  onPressed: _join, child: const Text('Qo\'shilish')))
         else if (_canWrite)
-          SafeArea(
-            child: Row(children: [
-              IconButton(onPressed: () => _attach(true), icon: const Icon(Icons.videocam_outlined)),
-              IconButton(onPressed: () => _attach(false), icon: const Icon(Icons.image_outlined)),
-              Expanded(
-                  child: TextField(
-                      controller: _text,
-                      minLines: 1,
-                      maxLines: 4,
-                      onSubmitted: (_) => _send(),
-                      decoration: const InputDecoration(
-                          hintText: 'Xabar...', border: OutlineInputBorder()))),
-              IconButton(onPressed: _send, icon: const Icon(Icons.send)),
-            ]),
-          )
+          _inputBar(cs)
         else
           const Padding(
               padding: EdgeInsets.all(12),
@@ -263,34 +388,82 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
 class _Bubble extends StatelessWidget {
   final Map<String, dynamic> msg;
   final bool mine;
+  final bool head; // ketma-ket xabarlarning birinchisi: ism va rasm shu yerda
   final int chatId;
-  const _Bubble({required this.msg, required this.mine, required this.chatId});
+  const _Bubble(
+      {required this.msg,
+      required this.mine,
+      required this.head,
+      required this.chatId});
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final media = msg['media'];
-    return Align(
-      alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 3),
-        padding: const EdgeInsets.all(8),
-        constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.8),
-        decoration: BoxDecoration(
-            color: mine ? cs.primaryContainer : cs.secondaryContainer,
-            borderRadius: BorderRadius.circular(12)),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          if (!mine)
-            Text('${msg['user']['display_name']}',
-                style: TextStyle(fontWeight: FontWeight.bold, color: cs.primary)),
-          if (media != null)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
+    final text = '${msg['text'] ?? ''}';
+    final user = Map<String, dynamic>.from(msg['user'] as Map);
+    final bubble = Container(
+      padding: EdgeInsets.fromLTRB(
+          media != null ? 4 : 12, media != null ? 4 : 8, media != null ? 4 : 12, 8),
+      constraints:
+          BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.72),
+      decoration: BoxDecoration(
+        gradient: mine
+            ? const LinearGradient(
+                colors: [Color(0xFF7C3AED), Color(0xFFDB2777)],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight)
+            : null,
+        color: mine ? null : cs.surfaceContainerHighest,
+        borderRadius: BorderRadius.only(
+          topLeft: const Radius.circular(18),
+          topRight: const Radius.circular(18),
+          bottomLeft: Radius.circular(mine ? 18 : 4),
+          bottomRight: Radius.circular(mine ? 4 : 18),
+        ),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (!mine && head)
+          Padding(
+            padding: EdgeInsets.fromLTRB(media != null ? 8 : 0, 0, 0, 2),
+            child: Text('${user['display_name'] ?? user['username']}',
+                style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 12,
+                    color: Color(0xFFDB2777))),
+          ),
+        if (media != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
               child: MediaView(
-                  media: Map<String, dynamic>.from(media as Map), chatId: chatId),
+                  media: Map<String, dynamic>.from(media as Map),
+                  chatId: chatId),
             ),
-          if ('${msg['text']}'.isNotEmpty) Text('${msg['text']}'),
-        ]),
+          ),
+        if (text.isNotEmpty)
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: media != null ? 8 : 0),
+            child: Text(text,
+                style: TextStyle(
+                    fontSize: 15, color: mine ? Colors.white : cs.onSurface)),
+          ),
+      ]),
+    );
+    return Padding(
+      padding: EdgeInsets.only(top: head ? 10 : 2),
+      child: Row(
+        mainAxisAlignment:
+            mine ? MainAxisAlignment.end : MainAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          if (!mine)
+            SizedBox(
+                width: 34,
+                child: head ? Avatar(user: user, size: 28) : null),
+          Flexible(child: bubble),
+        ],
       ),
     );
   }

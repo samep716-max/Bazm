@@ -197,13 +197,57 @@ class Api {
     await _saveAuth(Map<String, dynamic>.from(d as Map));
   }
 
-  Future<void> register(String username, String password, String name) async {
+  /// Ro'yxatdan o'tish. Rasm tanlangan bo'lsa akkaunt ochilgach yuklanadi;
+  /// rasm yuklanmasa ham akkaunt ochiq qoladi (keyin profildan qo'yish mumkin).
+  Future<void> register(String username, String password, String name,
+      {String? avatarPath}) async {
     final d = await _send('POST', '/auth/register', body: {
       'username': username,
       'password': password,
       'display_name': name
     });
     await _saveAuth(Map<String, dynamic>.from(d as Map));
+    if (avatarPath != null) {
+      try {
+        await uploadAvatar(avatarPath);
+      } on ApiError {
+        // akkaunt tayyor, rasmni keyinroq qo'yadi
+      }
+    }
+  }
+
+  /// Profil rasmini serverga yuklaydi va foydalanuvchi ma'lumotini yangilaydi.
+  /// Server tomoni: POST /me/avatar (multipart, "file" maydoni).
+  Future<void> uploadAvatar(String filePath) async {
+    await upload('/me/avatar', {}, filePath);
+    await refreshMe();
+  }
+
+  Future<void> refreshMe() async {
+    final me = await get('/me');
+    user = Map<String, dynamic>.from(me as Map);
+    await _p.setString('user', jsonEncode(user));
+  }
+
+  static const globalChatTitle = 'Umumiy chat';
+
+  /// Hamma uchun bitta umumiy chat: bor bo'lsa shuni (eng kichik id), yo'q bo'lsa yaratadi.
+  /// A'zo bo'lmasa avtomatik qo'shiladi.
+  Future<Map<String, dynamic>> openGlobalChat() async {
+    final list = (await get('/chats') as List)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .where((c) => c['type'] == 'group' && c['title'] == globalChatTitle)
+        .toList()
+      ..sort((a, b) => (a['id'] as int).compareTo(b['id'] as int));
+    var chat = list.isNotEmpty
+        ? list.first
+        : Map<String, dynamic>.from(await post('/chats',
+            {'type': 'group', 'title': globalChatTitle}) as Map);
+    if (chat['joined'] != true) {
+      chat = Map<String, dynamic>.from(
+          await post('/chats/${chat['id']}/join') as Map);
+    }
+    return chat;
   }
 
   /// Maxsus kanalni parol bilan ochish. 4 soatlik token xotirada saqlanadi.
