@@ -1,0 +1,44 @@
+name: Bazm APK
+
+on:
+  push:
+    branches: [main, bazm]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Android papkasini sozlash
+        run: bash flutter_app/tool/setup_android.sh
+      - name: Paketlar
+        working-directory: flutter_app
+        run: flutter pub get
+      - name: Tahlil
+        working-directory: flutter_app
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      - name: APK yig'ish
+        working-directory: flutter_app
+        run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazm-apk
+          path: flutter_app/build/app/outputs/flutter-apk/app-release.apk
+      - name: Release (telefondan yuklab olish uchun)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: bazm-${{ github.run_number }}
+          name: Bazm ${{ github.run_number }}
+          files: flutter_app/build/app/outputs/flutter-apk/app-release.apk

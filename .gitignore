@@ -1,0 +1,7 @@
+build/
+.dart_tool/
+android/
+data/
+*.db
+.env
+__pycache__/
