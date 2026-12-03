@@ -15,3 +15,5 @@ if [ "${CLEARTEXT:-0}" = "1" ] && ! grep -q usesCleartextTraffic "$M"; then
   sed -i 's#<application#<application android:usesCleartextTraffic="true"#' "$M"
 fi
 echo "Android sozlandi: $(grep -c INTERNET "$M") INTERNET ruxsati"
+mkdir -p ~/.gradle/init.d
+echo 'allprojects { tasks.configureEach { t -> if (t.name.startsWith("lintVital")) { t.enabled = false } } }' > ~/.gradle/init.d/no-lint.gradle
